@@ -1,0 +1,8 @@
+node_modules/
+dist/
+*.log
+examples/browser/dist/
+tests/gpu/dist/
+!docs/dist/
+tests/gpu/last_check.txt
+tests/gpu/after_queue.sh

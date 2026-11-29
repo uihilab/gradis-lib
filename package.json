@@ -1,0 +1,52 @@
+{
+  "name": "gradis-lib",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "GPU (WebGPU) 2D flood simulation: shallow-water and diffusive-wave solvers, water inputs and terrain preparation, for grids of tens of millions of cells.",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs"
+    }
+  },
+  "files": [
+    "dist",
+    "shaders",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node compile_shaders.cjs && tsup src/index.ts --format esm,cjs --dts --outDir dist --external fluxcell-gpu",
+    "dev": "tsup src/index.ts --format esm,cjs --dts --outDir dist --watch",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "shaders": "node compile_shaders.cjs",
+    "example:browser": "tsup --config examples/browser/tsup.config.ts && node examples/browser/serve.mjs",
+    "example:browser:build": "tsup --config examples/browser/tsup.config.ts",
+    "test:gpu": "tsup --config tests/gpu/tsup.config.ts && node examples/browser/serve.mjs"
+  },
+  "dependencies": {
+    "fluxcell-gpu": "https://codeload.github.com/uihilab/fluxcell/tar.gz/c62d8118839831529399b33815bac52a94738f55"
+  },
+  "devDependencies": {
+    "tsup": "^8.5.0",
+    "typescript": "~6.0.3",
+    "vitest": "^3.2.4",
+    "@types/node": "^20.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "hydrology",
+    "flood-simulation",
+    "gradis",
+    "shallow-water-equations",
+    "geospatial"
+  ],
+  "license": "MIT"
+}

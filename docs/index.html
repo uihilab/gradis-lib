@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>gradis-lib playground</title>
+  <style>
+    :root {
+      --bg: #f6f7f9; --panel: #ffffff; --sunk: #f1f3f6; --ink: #111827; --ink-2: #374151; --muted: #6b7280;
+      --line: #e3e6eb; --line-2: #cfd4dc; --accent: #1d4ed8; --accent-ink: #ffffff; --accent-soft: #eef2fd;
+      --warn: #a16207; --err: #b91c1c; --ok: #15803d;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      color-scheme: light;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117; --panel: #151b23; --sunk: #10151c; --ink: #e6e9ee; --ink-2: #c4cad3; --muted: #8b949e;
+        --line: #252c36; --line-2: #343d4a; --accent: #4c8dff; --accent-ink: #0b1220; --accent-soft: #15233d;
+        --warn: #d4a72c; --err: #f47067; --ok: #57ab5a;
+        color-scheme: dark;
+      }
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    html, body { margin: 0; background: var(--bg); color: var(--ink); }
+    body { height: 100vh; display: flex; flex-direction: column; overflow: hidden; font-size: 13.5px; line-height: 1.45; -webkit-font-smoothing: antialiased; }
+    button, input, select { font: inherit; color: inherit; }
+
+    .top { flex: none; display: flex; align-items: baseline; gap: 10px; padding: 12px 24px; border-bottom: 1px solid var(--line); background: var(--panel); }
+    .top b { font-size: 15px; font-weight: 650; letter-spacing: -.01em; }
+    .top .sub { color: var(--muted); }
+    .top .spacer { flex: 1; }
+    .status { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .status.ok { color: var(--ink-2); }
+    .status.bad { color: var(--err); }
+
+    /* the page fits the window: only the sidebar scrolls; the map takes the height the rest leaves */
+    .layout { flex: 1; min-height: 0; display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 20px; padding: 16px 24px; }
+    .side { display: flex; flex-direction: column; gap: 14px; min-width: 0; min-height: 0; overflow-y: auto; padding-right: 2px; scrollbar-width: thin; }
+    .side > * { flex: none; }
+    @media (max-width: 1000px) {
+      body { height: auto; overflow: auto; }
+      .layout { grid-template-columns: 1fr; padding: 16px; } .top { padding: 12px 16px; }
+      .side { overflow: visible; }
+    }
+    .card { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+    .section { padding: 14px 16px; }
+    .eyebrow { margin: 0 0 10px; font-size: 11px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); }
+
+    .scenarios { display: grid; gap: 2px; margin: 0 -8px; }
+    .scn { display: grid; grid-template-columns: 76px 1fr; gap: 12px; align-items: center; text-align: left; padding: 8px;
+           border: 0; border-radius: 5px; background: transparent; cursor: pointer; }
+    .scn:hover:not(:disabled) { background: var(--sunk); }
+    .scn[aria-pressed=true] { background: color-mix(in srgb, var(--ink) 7%, transparent); }
+    .scn canvas { width: 76px; height: 50px; border-radius: 3px; display: block; background: var(--line); }
+    .scn b { display: block; font-size: 13.5px; font-weight: 600; margin-bottom: 1px; }
+    .scn span { display: block; font-size: 12px; color: var(--muted); line-height: 1.35; }
+    .scn:disabled { opacity: .5; cursor: default; }
+
+    .drop { margin-top: 12px; display: block; padding: 11px 12px; border: 1px dashed var(--line-2); border-radius: 5px;
+            color: var(--muted); font-size: 12.5px; cursor: pointer; }
+    .drop b { color: var(--ink-2); font-weight: 600; }
+    .drop:hover, .drop.over { border-color: var(--accent); color: var(--ink-2); }
+    .drop input { display: none; }
+
+    .controls { display: grid; gap: 12px; }
+    .field { display: grid; gap: 4px; }
+    .field label { font-size: 12px; font-weight: 500; color: var(--ink-2); }
+    .field input, .field select { width: 100%; height: 34px; padding: 0 10px; border: 1px solid var(--line-2); border-radius: 5px; background: var(--panel); }
+    .field input:focus, .field select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent); }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .actions { display: flex; gap: 8px; }
+    .btn { height: 34px; padding: 0 14px; border-radius: 5px; border: 1px solid var(--line-2); background: var(--panel); cursor: pointer; font-weight: 550; }
+    .btn:hover:not(:disabled) { background: var(--sunk); }
+    .btn.primary { flex: 1; background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+    .btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, black); }
+    .btn:disabled { opacity: .45; cursor: default; }
+    .btn.small { height: 28px; padding: 0 10px; font-size: 12.5px; }
+    .progress { height: 3px; background: var(--line); overflow: hidden; }
+    .progress > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+    .progress-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; margin-top: 6px; }
+    .links { display: flex; gap: 8px; }
+
+    details.log summary { cursor: pointer; list-style: none; }
+    details.log summary::-webkit-details-marker { display: none; }
+    #log { font: 11.5px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; max-height: 200px; overflow: auto; margin: 10px 0 0; color: var(--muted); }
+    .warn { color: var(--warn); } .err { color: var(--err); } .ok { color: var(--ok); }
+
+    .stage { display: flex; flex-direction: column; gap: 12px; min-width: 0; min-height: 0; overflow: hidden; }
+    .stage > * { flex: none; }
+    .stage-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    .stage-head h1 { margin: 0; font-size: 20px; letter-spacing: -.015em; font-weight: 650; }
+    .stage-head p { margin: 4px 0 0; color: var(--muted); max-width: 900px; }
+    .seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: 5px; overflow: hidden; background: var(--panel); }
+    .seg button { border: 0; border-left: 1px solid var(--line-2); background: transparent; height: 30px; padding: 0 12px; font-size: 12.5px; font-weight: 550; color: var(--ink-2); cursor: pointer; }
+    .seg button:first-child { border-left: 0; }
+    .seg button[aria-pressed=true] { background: var(--ink); color: var(--panel); }
+
+    /* map on the left, numbers and charts in a column on the right */
+    .stage > .body { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) clamp(300px, 26vw, 400px); gap: 12px; }
+    .info { display: flex; flex-direction: column; gap: 12px; min-height: 0; min-width: 0; }
+    .info > .chart { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; }
+    .info > .chart canvas { flex: 1 1 0; min-height: 60px; height: auto; }
+    .map-card { min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+    .map-wrap { position: relative; flex: 1; min-height: 0; background: var(--sunk); display: grid; place-items: center; overflow: hidden; }
+    #map { display: block; width: 0; height: 0; cursor: crosshair; }
+    @media (max-width: 1000px) {
+      .stage { overflow: visible; } .stage > .body { grid-template-columns: 1fr; } .map-wrap { flex: none; }
+      .info > .chart { flex: none; } .info > .chart canvas { flex: none; height: 180px; }
+    }
+    .empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); }
+    .tip { position: absolute; pointer-events: none; padding: 7px 9px; font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums;
+           display: none; white-space: nowrap; z-index: 3; background: var(--panel); border: 1px solid var(--line-2); border-radius: 4px; }
+    .tip b { font-weight: 600; }
+    .map-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; padding: 10px 14px;
+               border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); }
+    .map-bar .time { font-variant-numeric: tabular-nums; color: var(--ink); font-weight: 600; font-size: 13px; min-width: 64px; }
+    .map-bar .legend { flex: 0 1 280px; min-width: 140px; }
+    .map-bar #readout { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .map-bar .btn { flex: none; margin-left: auto; }
+    .legend .t { color: var(--ink-2); margin-bottom: 4px; }
+    .legend .bar { height: 6px; }
+    .legend .ticks { display: flex; justify-content: space-between; margin-top: 3px; font-variant-numeric: tabular-nums; }
+    @media (max-width: 1400px) { .map-bar #readout { display: none; } }
+
+    .foot { flex: none; display: flex; align-items: center; gap: 16px; padding: 8px 24px; border-top: 1px solid var(--line);
+            background: var(--panel); font-size: 12px; color: var(--muted); }
+    .foot a { color: inherit; text-decoration: none; }
+    .foot a:hover { color: var(--ink); }
+    .lab { display: flex; align-items: center; gap: 10px; }
+    .lab img { height: 24px; width: auto; display: block; }
+    .lab span { display: flex; flex-direction: column; line-height: 1.25; }
+    .lab b { font-size: 11.5px; font-weight: 650; color: var(--ink-2); letter-spacing: .01em; }
+    .lab small { font-size: 11px; }
+    .foot .spacer { flex: 1; }
+    .foot nav { display: flex; gap: 14px; }
+    @media (max-width: 1000px) { .foot { padding: 10px 16px; flex-wrap: wrap; } }
+    .kpis { flex: none; display: grid; grid-template-columns: 1fr 1fr; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+    .kpi { padding: 9px 14px; box-shadow: -1px 0 0 var(--line), 0 -1px 0 var(--line); }
+    .kpi:first-child { grid-column: 1 / -1; }
+    .kpi .k { font-size: 11.5px; color: var(--muted); }
+    .kpi .v { font-size: 17px; font-weight: 600; letter-spacing: -.015em; font-variant-numeric: tabular-nums; margin-top: 1px; }
+
+    .chart { padding: 10px 14px 10px; }
+    .chart h3 { margin: 0; font-size: 13.5px; font-weight: 600; }
+    .chart .head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 4px; min-width: 0; }
+    .chart .sub { margin: 0; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .chart canvas { width: 100%; display: block; }
+    .keys { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 12px; color: var(--ink-2); margin-top: 4px; min-height: 18px; }
+    .keys span { display: inline-flex; align-items: center; gap: 6px; }
+    .keys i { width: 12px; height: 2px; }
+  </style>
+</head>
+<body>
+  <header class="top">
+    <b>gradis-lib</b><span class="sub">playground</span>
+    <div class="spacer"></div>
+    <span class="status" id="gpu-pill"><span id="gpu-text">Checking WebGPU</span></span>
+  </header>
+
+  <main class="layout">
+    <aside class="side">
+      <section class="card section">
+        <h2 class="eyebrow">Scenarios</h2>
+        <div class="scenarios" id="cards"></div>
+        <label class="drop" id="drop">
+          <b>Your own terrain.</b> Drop a GeoTIFF elevation model here, or click to choose one. It runs rain on that terrain: set the rain below, click the map to place gauges, then Run.
+          <input id="file" type="file" accept=".tif,.tiff" />
+        </label>
+      </section>
+
+      <section class="card section controls">
+        <h2 class="eyebrow" style="margin:0">Run</h2>
+        <div class="field"><label for="solver">Solver</label><select id="solver"></select></div>
+        <div class="grid2">
+          <div class="field"><label for="duration">Duration (s)</label><input id="duration" type="number" min="1" value="3600" /></div>
+          <div class="field"><label for="interval">Update every (s)</label><input id="interval" type="number" min="0.1" step="any" value="60" /></div>
+        </div>
+        <div class="field"><label for="rain">Extra rain (mm/h)</label><input id="rain" type="number" min="0" step="any" value="0" /></div>
+        <div class="actions">
+          <button id="run" class="btn primary" disabled>Run</button>
+          <button id="stop" class="btn" disabled>Stop</button>
+        </div>
+        <div>
+          <div class="progress"><i id="progress"></i></div>
+          <div class="progress-meta"><span id="progress-t">&nbsp;</span><span id="progress-rt"></span></div>
+        </div>
+        <div class="links">
+          <button id="dl-csv" class="btn small" disabled>Gauges CSV</button>
+          <button id="dl-png" class="btn small" disabled>Map PNG</button>
+        </div>
+      </section>
+
+      <section class="card section">
+        <details class="log">
+          <summary><h2 class="eyebrow" style="margin:0">Log</h2></summary>
+          <pre id="log"></pre>
+        </details>
+      </section>
+    </aside>
+
+    <section class="stage">
+      <div class="stage-head">
+        <div>
+          <h1 id="title">Pick a scenario</h1>
+          <p id="about">Five ready-made floods, or your own terrain. Choose one on the left, then press Run.</p>
+        </div>
+        <div class="seg" id="colour" role="group" aria-label="Map layer">
+          <button data-mode="depth" aria-pressed="true">Depth</button>
+          <button data-mode="max" aria-pressed="false">Max depth</button>
+          <button data-mode="speed" aria-pressed="false">Speed</button>
+          <button data-mode="wse" aria-pressed="false">Water level</button>
+        </div>
+      </div>
+
+      <div class="body">
+        <div class="card map-card">
+          <div class="map-wrap" id="map-wrap">
+            <canvas id="map" width="1" height="1"></canvas>
+            <div class="empty" id="empty">No terrain loaded yet.</div>
+            <div class="tip" id="tip"></div>
+          </div>
+          <div class="map-bar">
+            <span class="time" id="badge"><span id="badge-t">0:00:00</span></span>
+            <div class="legend" id="legend" hidden>
+              <div class="t" id="legend-title">Water depth</div>
+              <div class="bar" id="legend-bar"></div>
+              <div class="ticks" id="legend-ticks"></div>
+            </div>
+            <span id="readout">Hover the map for values. Click to place a gauge.</span>
+            <button id="clear-gauges" class="btn small">Clear gauges</button>
+          </div>
+        </div>
+
+        <div class="info">
+          <div class="kpis">
+            <div class="kpi"><div class="k">Simulated time</div><div class="v" id="s-t">-</div></div>
+            <div class="kpi"><div class="k">Max depth</div><div class="v" id="s-h">-</div></div>
+            <div class="kpi"><div class="k">Flooded area (over 5 cm)</div><div class="v" id="s-a">-</div></div>
+            <div class="kpi"><div class="k">Water volume</div><div class="v" id="s-vol">-</div></div>
+            <div class="kpi"><div class="k">Speed</div><div class="v" id="s-speed">-</div></div>
+          </div>
+
+          <div class="card chart"><div class="head"><h3>Gauges</h3><p class="sub">Water depth at each gauge</p></div>
+            <canvas id="chart-g"></canvas><div class="keys" id="keys-g"></div></div>
+          <div class="card chart"><div class="head"><h3 id="chart-f-title">Flow</h3><p class="sub" id="chart-f-sub">Inflow and outflow through the edges</p></div>
+            <canvas id="chart-f"></canvas><div class="keys" id="keys-f"></div></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <a class="lab" href="https://hydroinformatics.tulane.edu/" target="_blank" rel="noopener" title="Hydroinformatics Lab, Tulane University">
+      <img src="./assets/hilab.png" alt="Hydroinformatics Lab logo" width="48" height="24" />
+      <span><b>Hydroinformatics Lab</b><small>Tulane University</small></span>
+    </a>
+    <div class="spacer"></div>
+    <nav>
+      <a href="https://github.com/uihilab/gradis-lib-private" target="_blank" rel="noopener">gradis-lib on GitHub</a>
+      <span>MIT licence</span>
+    </nav>
+  </footer>
+  <script type="module" src="./dist/main.js"></script>
+</body>
+</html>
