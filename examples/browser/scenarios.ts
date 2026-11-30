@@ -205,7 +205,7 @@ const river: ScenarioDef = {
       terrain: bed, width: W, height: H, dx: g.cell, depth: water,
       inflows: [{ kind: 'river', id: 'upstream', from: a, to: b, hydrograph: hydrograph(q) }],
       inflow: lerpSeries(q),
-      gauges: [at(200, yAt(200), 'channel, mid-reach'), at(250, Hd / 2 - 72, 'old meander'), at(380, yAt(380), 'channel, downstream')],
+      gauges: [at(200, yAt(200), 'channel, mid-reach'), at(250 + 26 * Math.cos(3.0), Hd / 2 - 52 + 20 * Math.sin(3.0), 'old meander'), at(380, yAt(380), 'channel, downstream')],
     };
   },
 };

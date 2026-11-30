@@ -1,17 +1,17 @@
 # gradis-lib
 
-GPU (WebGPU) 2D flood simulation as a library. It covers the solvers, the water added into the domain and the terrain management.
+GPU (WebGPU) 2D flood simulation as a library. It covers the solvers, the water you add and the terrain the water runs on.
 
-- **Seven solvers.** **FluxCell** is a second-order MUSCL-Hancock / HLLC shallow-water solver ([`fluxcell-gpu`](https://github.com/uihilab/fluxcell)). The other six are explicit schemes including local Lax-Friedrichs, diffusive wave (plain and Manning), kinematic wave, relaxed diffusion and slope-proportional transfer.
+- **Seven solvers.** **FluxCell** is a second-order MUSCL-Hancock / HLLC shallow-water solver ([`fluxcell-gpu`](https://github.com/uihilab/fluxcell)). The other six are explicit schemes: local Lax-Friedrichs, diffusive wave (plain and Manning), kinematic wave, relaxed diffusion and slope-proportional transfer.
 - **GPU-resident state.** Depth and velocity live in GPU buffers.
   - Advancing never reads them back.
   - FluxCell runs 256-step batches with its own GPU timestep and rollback.
   - The explicit schemes submit up to 256 substeps at once, with the CFL step reduced on the GPU.
-- **Reads only when asked.**
+- **Reads only when you ask.**
   - Whole fields come back through persistent staging buffers.
   - A list of cells (gauges, sections) can be gathered on the GPU instead.
   - The per-cell maximum depth and speed can be kept on the GPU for flood maps.
-  - The buffers are exposed for the device's WebGPU passes or renderers.
+  - The buffers are exposed for your own WebGPU passes or renderers.
 - **Large grids.** The engine needs 8 bytes per cell in its largest buffer. `requestDevice()` asks for the adapter's full limits, so tens of millions of cells fit on a desktop GPU.
 - **Water.**
   - Initial depth.
@@ -32,7 +32,7 @@ GPU (WebGPU) 2D flood simulation as a library. It covers the solvers, the water 
 ## Installation
 
 ```bash
-git clone https://github.com/uihilab/gradis-lib.git
+git clone https://github.com/uihilab/gradis-lib-private.git
 cd gradis-lib
 npm install
 npm run build        # shaders inlined into src/engine/shaders.ts, bundle to dist/ (ESM + CJS + .d.ts)
@@ -53,7 +53,8 @@ const device = await requestDevice();
 const dem = prepareDEM(await readGeoTIFF(await (await fetch('terrain.tif')).arrayBuffer()));   // { fill: 'full' } to fill depressions
 
 const sim = await Simulation.create(device, { dem, solver: 'fluxcell', manning: 0.035, trackMaxima: true });
-sim.addRiverInflow('river', sim.cellAt(x0, y0), sim.cellAt(x1, y1), [{ t: 0, q: 50 }, { t: 3 * 3600, q: 600 }, { t: 12 * 3600, q: 80 }]);
+sim.addRiverInflow('river', sim.cellAt(x0, y0), sim.cellAt(x1, y1),
+                   [{ t: 0, q: 50 }, { t: 3 * 3600, q: 600 }, { t: 12 * 3600, q: 80 }]);
 sim.setRain(20);                                   // mm/h
 
 await sim.run(12 * 3600, 900, async ({ t }) => {   // 15-minute reporting interval; nothing is read back
@@ -73,7 +74,7 @@ const sim = await Simulation.create(device, {
 });
 ```
 
-Prepared terrain can also come from the users own arrays, here with every depression filled:
+Prepared terrain can also come from your own arrays, here with every depression filled:
 
 ```ts
 const dem = prepareDEM({ data, width, height }, { dx: 2, fill: 'full' });

@@ -15,11 +15,11 @@ type Mode = 'depth' | 'max' | 'speed' | 'wse';
 type Case = ScenarioCase & { mask?: Uint8Array; cellAspect?: number; style?: 'urban' | 'natural' };
 type RGB = [number, number, number];
 /** Terrain image at `up` pixels per cell, with its hillshade (0..1) per pixel. */
-type Base = { rgb: Uint8ClampedArray; shade: Float32Array; up: number; w: number; h: number; exact: boolean };
+type Base = { rgb: Uint8ClampedArray<ArrayBuffer>; shade: Float32Array; up: number; w: number; h: number; exact: boolean };
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const ui = {
   cards: $('cards'), file: $<HTMLInputElement>('file'), drop: $('drop'), title: $('title'), about: $('about'),
-  solver: $<HTMLSelectElement>('solver'), duration: $<HTMLInputElement>('duration'), interval: $<HTMLInputElement>('interval'),
+  solver: $<HTMLSelectElement>('solver'), duration: $<HTMLInputElement>('duration'), grid: $<HTMLSelectElement>('grid'),
   rain: $<HTMLInputElement>('rain'), run: $<HTMLButtonElement>('run'), stop: $<HTMLButtonElement>('stop'),
   progress: $('progress'), progressT: $('progress-t'), progressRt: $('progress-rt'),
   dlCsv: $<HTMLButtonElement>('dl-csv'), dlPng: $<HTMLButtonElement>('dl-png'), log: $<HTMLPreElement>('log'),
@@ -43,6 +43,7 @@ let terrain: Float32Array | null = null, mask: Uint8Array | null = null;
 let base: Base | null = null;
 let state: { h: Float32Array; u: Float32Array; v: Float32Array } | null = null;
 let maxDepth: Float32Array | null = null;
+const timing: { adv: number; read: number; draw: number; step: number }[] = [];
 let flow: { t: number; inflow: number; outflow: number; volume: number }[] = [];
 const built = new Map<string, Case>();
 
@@ -202,7 +203,7 @@ setTimeout(() => {
   for (const def of SCENARIOS) {
     const c: Case = { ...def.build(true), style: def.id === 'urban' ? 'urban' : 'natural' }, cv = ui.cards.querySelector<HTMLCanvasElement>(`.scn[data-id="${def.id}"] canvas`)!;
     const t = renderTerrain(c.terrain, c.width, c.height, c.dx, null, c.style ?? 'natural', c.cover);
-    if (c.depth) paintWater(t, c.width, c.height, c.depth, null, null, 'depth', c.terrain);
+    if (c.depth) paintWater(t, { gw: c.width, gh: c.height, f: 1, zc: c.terrain, dxm: c.dx }, c.depth, null, null, 'depth', c.terrain, c.width, c.height);
     const off = new OffscreenCanvas(t.w, t.h);
     off.getContext('2d')!.putImageData(new ImageData(t.rgb, t.w, t.h), 0, 0);
     const ctx = cv.getContext('2d')!, k = Math.max(cv.width / t.w, cv.height / t.h);
@@ -219,7 +220,7 @@ function loadScenario(def: ScenarioDef) {
   if (running) return;
   const c = getCase(def);
   markCard(def.id);
-  ui.duration.value = String(def.duration); ui.interval.value = String(def.interval);
+  ui.duration.value = String(def.duration);
   for (const o of ui.solver.options) o.text = solverName(o.value) + (o.value === def.solver ? '  (recommended)' : '');
   ui.solver.value = def.solver;
   ui.title.textContent = def.title;
@@ -235,6 +236,7 @@ function setCase(c: Case, name: string, def: ScenarioDef | null) {
   current = { def, c, name };
   W = c.width; H = c.height; dx = c.dx; aspect = c.cellAspect ?? 1;
   terrain = c.terrain; mask = c.mask ?? null;
+  grid = identity(); fillGrids(c);
   base = renderTerrain(terrain, W, H, dx, mask, c.style ?? 'natural', c.cover, upFor(mapSize().cssW));
   gauges = []; flow = []; maxDepth = null;
   state = c.depth ? { h: c.depth, u: new Float32Array(W * H), v: new Float32Array(W * H) } : null;
@@ -269,6 +271,118 @@ ui.drop.addEventListener('dragover', e => { e.preventDefault(); ui.drop.classLis
 ui.drop.addEventListener('dragleave', () => ui.drop.classList.remove('over'));
 ui.drop.addEventListener('drop', e => { e.preventDefault(); ui.drop.classList.remove('over'); const f = e.dataTransfer?.files?.[0]; if (f) openTerrain(f); });
 
+// model grid: the case runs on a coarser grid than it is drawn on (block-averaged terrain), chosen per device
+/** The grid the water lives on: gw x gh cells of f display cells each, its ground zc and cell size dxm [m]. */
+type Grid = { gw: number; gh: number; f: number; zc: Float32Array; dxm: number };
+const identity = (): Grid => ({ gw: W, gh: H, f: 1, zc: terrain!, dxm: dx });
+let grid: Grid | null = null;
+const MAX_AUTO_M = 10;          // Auto never runs coarser than this
+const URBAN_MAX_M = 4;          // streets need at most this
+const BUDGET_S = 20;            // Auto aims to finish a run within this wall time
+const PROBE_S = 3;              // ... judged from this much wall time on the coarsest grid
+const MARGIN = 1.6;             // ... with this margin when the probe did not see the whole run
+const autoCache = new Map<string, number>();
+
+/** Coarsening factors offered for a case: whole multiples of the native cell up to 10 m (4 m for a city). */
+function gridFactors(c: Case): number[] {
+  const fmax = Math.max(1, Math.floor((c.style === 'urban' ? URBAN_MAX_M : MAX_AUTO_M) * 1.08 / c.dx));
+  const nice = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 25, 32];
+  const fs = nice.filter(f => f < fmax);
+  return [...fs, fmax];
+}
+
+/** The case on a grid f times coarser: block means of ground (a city cell is a building only when most of it is),
+ *  depth averaged (volume kept), inflow lines, cells and gauges moved to the coarse cells. */
+function coarsen(c: Case, f: number): Case {
+  if (f === 1) return c;
+  const gw = Math.floor(c.width / f), gh = Math.floor(c.height / f), N = gw * gh;
+  const z = new Float32Array(N), depth = c.depth ? new Float32Array(N) : undefined, mk = c.mask ? new Uint8Array(N) : undefined;
+  for (let R = 0; R < gh; R++) for (let C = 0; C < gw; C++) {
+    let zs = 0, n = 0, zb = 0, nb = 0, ds = 0, masked = 0;
+    for (let r = R * f; r < R * f + f; r++) for (let q = C * f; q < C * f + f; q++) {
+      const i = r * c.width + q;
+      if (c.mask && c.mask[i]) { masked++; continue; }
+      if (c.cover && c.cover[i] === 3) { zb += c.terrain[i]; nb++; } else { zs += c.terrain[i]; n++; }
+      if (c.depth) ds += c.depth[i];
+    }
+    const k = R * gw + C;
+    z[k] = nb > n ? zb / nb : n ? zs / n : zb / Math.max(1, nb);
+    if (depth) depth[k] = ds / (f * f);
+    if (mk) mk[k] = masked * 2 > f * f ? 1 : 0;
+  }
+  const cell = (p: [number, number]): [number, number] => [Math.min(gw - 1, Math.floor(p[0] / f)), Math.min(gh - 1, Math.floor(p[1] / f))];
+  return {
+    ...c, terrain: z, width: gw, height: gh, dx: c.dx * f, depth, mask: mk, cover: undefined,
+    inflows: c.inflows.map(s => s.kind === 'river' ? { ...s, from: cell(s.from), to: cell(s.to) }
+                                                   : { ...s, cell: cell(s.cell), radius: Math.round((s.radius ?? 0) / f) }),
+    gauges: c.gauges.map(g => { const [col, row] = cell([g.col, g.row]); return { ...g, col, row }; }),
+  };
+}
+
+/** The model cell a gauge reads: on a coarser grid, the lowest cell around it (a gauge sits in the channel). */
+function gaugeCell(g: { col: number; row: number }, c: Case, f: number): [number, number] {
+  const C = Math.min(c.width - 1, Math.floor(g.col / f)), R = Math.min(c.height - 1, Math.floor(g.row / f));
+  if (f === 1) return [C, R];
+  let best: [number, number] = [C, R];
+  for (let r = Math.max(0, R - 1); r <= Math.min(c.height - 1, R + 1); r++) for (let q = Math.max(0, C - 1); q <= Math.min(c.width - 1, C + 1); q++)
+    if (c.terrain[r * c.width + q] < c.terrain[best[1] * c.width + best[0]]) best = [q, r];
+  return best;
+}
+
+async function buildSim(dev: GPUDevice, c: Case, solver: SolverName) {
+  const s = await Simulation.create(dev, {
+    dem: { terrain: c.terrain, width: c.width, height: c.height, dx: c.dx, cellAspect: c.cellAspect ?? 1, mask: c.mask },
+    solver, depth: c.depth, trackMaxima: true,
+  });
+  for (const f of c.inflows) {
+    if (f.kind === 'river') s.addRiverInflow(f.id, f.from, f.to, f.hydrograph);
+    else s.addPointInflow(f.id, f.cell, f.rate, f.radius ?? 0);
+  }
+  if (c.rain) s.setRain(c.rain.mmhr);
+  return s;
+}
+
+/**
+ * Auto: runs the case on its coarsest grid on this GPU for up to PROBE_S of wall time (the whole run when it is
+ * that quick), then takes the finest grid whose estimated run fits the budget. Cost grows as 1/dx^3 (cells 1/dx^2,
+ * explicit steps 1/dx); the margin covers the deeper, faster water later in a run than the probe saw.
+ */
+async function autoFactor(dev: GPUDevice, c: Case, solver: SolverName, total: number): Promise<number> {
+  const fs = gridFactors(c), key = `${current.name}|${solver}|${total}`;
+  if (autoCache.has(key)) return autoCache.get(key)!;
+  const fc = fs[fs.length - 1], cc = coarsen(c, fc);
+  const s = await buildSim(dev, cc, solver);
+  try {
+    await s.advance(Math.min(5, total * 0.005));                     // warm-up: pipelines, first batches
+    const t0 = performance.now(), s0 = s.t;
+    let chunk = total / 200;
+    while (s.t < total - 1e-9 && performance.now() - t0 < PROBE_S * 1000) {
+      const w = performance.now();
+      await s.advance(Math.min(chunk, total - s.t));
+      chunk *= Math.min(2, Math.max(0.5, 0.25 / Math.max(1e-3, (performance.now() - w) / 1000)));
+    }
+    const done = s.t >= total - 1e-9;
+    const perSimS = (performance.now() - t0) / 1000 / Math.max(1e-6, s.t - s0) * (done ? 1 : MARGIN);   // wall s per simulated s
+    let pick = fc;
+    for (const f of fs) {                                             // finest first
+      const est = perSimS * total * (fc / f) ** 3;
+      if (est <= BUDGET_S) { pick = f; break; }
+    }
+    log(`Auto grid: ${(c.dx * pick).toFixed(1)} m (on this GPU the ${(c.dx * fc).toFixed(1)} m grid runs ${(1 / perSimS).toFixed(0)}× real time)`);
+    autoCache.set(key, pick);
+    return pick;
+  } finally { s.dispose(); }
+}
+
+function fillGrids(c: Case) {
+  ui.grid.replaceChildren(new Option('Auto (fits this device)', 'auto'));
+  for (const f of gridFactors(c).reverse()) {
+    const m = c.dx * f, cells = Math.floor(c.width / f) * Math.floor(c.height / f);
+    ui.grid.append(new Option(`${m < 10 ? m.toFixed(1) : m.toFixed(0)} m  (${(cells / 1e3).toFixed(0)}k cells)${f === 1 ? ', full detail' : ''}`, String(f)));
+  }
+  ui.grid.value = 'auto';
+}
+
 // running
 async function getDevice(): Promise<GPUDevice> {
   if (device) return device;
@@ -278,26 +392,23 @@ async function getDevice(): Promise<GPUDevice> {
 }
 
 ui.run.addEventListener('click', async () => {
-  const c = current.c;
-  if (!c || running) return;
+  const c0 = current.c;
+  if (!c0 || running) return;
   running = true; stopAsked = false;
   setBusy(true);
   ui.dlCsv.disabled = true;
   try {
     const dev = await getDevice();
-    sim?.dispose();
-    log('Building the simulator…');
+    sim?.dispose(); sim = null;
     const solver = (ui.solver.value || 'fluxcell') as SolverName;
-    sim = await Simulation.create(dev, {
-      dem: { terrain: c.terrain, width: c.width, height: c.height, dx: c.dx, cellAspect: c.cellAspect ?? 1, mask: c.mask },
-      solver, depth: c.depth, trackMaxima: true,
-    });
-    for (const f of c.inflows) {
-      if (f.kind === 'river') sim.addRiverInflow(f.id, f.from, f.to, f.hydrograph);
-      else sim.addPointInflow(f.id, f.cell, f.rate, f.radius ?? 0);
-    }
+    duration = Math.max(0, Number(ui.duration.value));
+    if (ui.grid.value === 'auto') log('Timing this GPU to choose the model grid…');
+    const f = ui.grid.value === 'auto' ? await autoFactor(dev, c0, solver, duration) : Number(ui.grid.value);
+    const c = coarsen(c0, f);
+    grid = { gw: c.width, gh: c.height, f, zc: c.terrain, dxm: c.dx };
+    sim = await buildSim(dev, c, solver);
     for (const g of gauges) g.series = [];
-    log(`Grid ${W} × ${H}, dx ${dx.toFixed(2)} m, solver ${solverName(sim.solver)}`);
+    log(`Model grid ${c.width} × ${c.height} at ${c.dx.toFixed(1)} m${f > 1 ? ` (drawn on the ${c0.dx.toFixed(1)} m terrain)` : ''}, solver ${solverName(sim.solver)}`);
     if (current.def && solver !== current.def.solver) log(`Recommended for this scenario: ${solverName(current.def.solver)}`, 'warn');
 
     // forcing the page adds: the scenario's rain (until its stop time) and the extra rain
@@ -305,50 +416,60 @@ ui.run.addEventListener('click', async () => {
     const rainNow = (t: number) => (sRain && t < sRain.until_s ? sRain.mmhr : 0) + extra;
     let rainOn = rainNow(0);
     sim.setRain(rainOn);
-    let active = W * H; if (c.mask) { active = 0; for (const m of c.mask) if (!m) active++; }
-    const area = active * dx * dx;
-    const inflowAt = (t: number) => (c.inflow ? c.inflow(t) - (sRain && t < sRain.until_s ? sRain.mmhr / 3.6e6 * area : 0) : 0) + rainNow(t) / 3.6e6 * area;
+    let active = c.width * c.height; if (c.mask) { active = 0; for (const m of c.mask) if (!m) active++; }
+    const cellA = c.dx * c.dx, area = active * cellA;
+    const inflowAt = (t: number) => (c.inflow ? c.inflow(t) - (sRain && t < sRain.until_s ? sRain.mmhr / 3.6e6 * c0.width * c0.height * c0.dx * c0.dx : 0) : 0) + rainNow(t) / 3.6e6 * area;
     const knownInflow = !!c.inflow || extra > 0;
 
-    duration = Math.max(0, Number(ui.duration.value));
-    const interval = Math.max(0.01, Number(ui.interval.value));
+    // the simulated time per update adapts so each update takes about FRAME_S of wall time (smooth, few readbacks)
+    const FRAME_S = 0.12;
+    let chunk = Math.max(0.5, Math.min(duration / 400, current.def?.interval ?? 10));
     const wall0 = performance.now();
-    let vPrev = await volumeNow(), tPrev = 0;
+    let vPrev = await volumeNow(cellA), tPrev = 0;
     flow = [{ t: 0, inflow: inflowAt(0), outflow: 0, volume: vPrev }];
     while (!stopAsked && sim.t < duration - 1e-9) {
-      let dt = Math.min(interval, duration - sim.t);
-      if (sRain && sim.t < sRain.until_s) dt = Math.min(dt, sRain.until_s - sim.t);
-      await sim.advance(dt);
+      let step = Math.min(chunk, duration - sim.t);
+      if (sRain && sim.t < sRain.until_s) step = Math.min(step, sRain.until_s - sim.t);
+      const w0 = performance.now();
+      await sim.advance(step);
+      const took = (performance.now() - w0) / 1000;
+      const tA = performance.now();
+      chunk = Math.max(0.05, Math.min(duration / 60, chunk * Math.min(2, Math.max(0.5, FRAME_S / Math.max(1e-3, took)))));
       const t = sim.t, rate = rainNow(t);
       if (rate !== rainOn) { sim.setRain(rate); rainOn = rate; log(`Rain ${rate > 0 ? `now ${rate} mm/h` : 'stopped'} at ${fmtT(t)}`); }
 
-      state = await sim.readState();                                   // for drawing; a headless run reads nothing
-      maxDepth = (await sim.maxima()).depth;
+      state = await sim.readState();
+      if (mode === 'max' || sim.t >= duration - 1e-9) maxDepth = (await sim.maxima()).depth;
       if (gauges.length) {
-        const s = await sim.sample(gauges.map(g => [g.col, g.row] as [number, number]));
+        const s = await sim.sample(gauges.map(g => gaugeCell(g, c, f)));
         gauges.forEach((g, k) => g.series.push([t, s[k].h]));
       }
+      const tR = performance.now();
       let vol = 0, wet = 0, hmax = 0;
       for (const d of state.h) if (d > 0) { vol += d; if (d > 0.05) wet++; if (d > hmax) hmax = d; }
-      vol *= dx * dx;
-      // water balance over the interval: what came in, minus what stayed, left through the edges
-      const steps = 8, h = (t - tPrev) / steps;
-      let vin = 0; for (let k = 0; k < steps; k++) vin += inflowAt(tPrev + (k + 0.5) * h) * h;
+      vol *= cellA;
+      // water balance over the update: what came in, minus what stayed, left through the edges
+      const n = 8, hh = (t - tPrev) / n;
+      let vin = 0; for (let k = 0; k < n; k++) vin += inflowAt(tPrev + (k + 0.5) * hh) * hh;
       flow.push({ t, inflow: inflowAt(t), outflow: Math.max(0, (vin - (vol - vPrev)) / Math.max(1e-9, t - tPrev)), volume: vol });
       vPrev = vol; tPrev = t;
 
       const wall = (performance.now() - wall0) / 1000, rt = wall > 0 ? t / wall : 0;
       ui.st.textContent = fmtT(t);
       ui.sh.textContent = `${hmax.toFixed(2)} m`;
-      ui.sa.textContent = fmtA(wet * dx * dx);
+      ui.sa.textContent = fmtA(wet * cellA);
       ui.svol.textContent = fmtV(vol);
       ui.sspeed.textContent = rt ? `${rt.toFixed(rt < 10 ? 1 : 0)}× real time` : '-';
       ui.progress.style.width = `${Math.min(100, 100 * t / duration)}%`;
       ui.progressT.textContent = `${fmtT(t)} of ${fmtT(duration)}`;
       ui.progressRt.textContent = rt ? `${rt.toFixed(rt < 10 ? 1 : 0)}× real time` : '';
+      const tD0 = performance.now();
       redraw(knownInflow);
+      timing.push({ adv: tA - w0, read: tR - tA, draw: performance.now() - tD0, step }); if (timing.length > 500) timing.shift();
       await nextFrame();
     }
+    maxDepth = (await sim.maxima()).depth;
+    redraw(knownInflow);
     log(stopAsked ? `Stopped at ${fmtT(sim.t)}` : `Done: ${fmtT(sim.t)} simulated in ${((performance.now() - wall0) / 1000).toFixed(1)} s`, stopAsked ? '' : 'ok');
     ui.dlCsv.disabled = !gauges.length;
   } catch (e: any) {
@@ -360,10 +481,10 @@ ui.run.addEventListener('click', async () => {
   }
 });
 
-async function volumeNow() {
+async function volumeNow(cellA: number) {
   const h = await sim!.readDepth();
   let v = 0; for (const d of h) if (d > 0) v += d;
-  return v * dx * dx;
+  return v * cellA;
 }
 
 ui.stop.addEventListener('click', () => { stopAsked = true; });
@@ -384,11 +505,13 @@ function cellAt(ev: MouseEvent) {
 ui.map.addEventListener('mousemove', ev => {
   const c = cellAt(ev);
   if (!c || !terrain) { ui.tip.style.display = 'none'; return; }
-  const h = state?.h[c.i] ?? 0, u = state?.u[c.i] ?? 0, v = state?.v[c.i] ?? 0, z = terrain[c.i];
+  const g = grid ?? identity(), gi = Math.min(g.gh - 1, Math.floor(c.row / g.f)) * g.gw + Math.min(g.gw - 1, Math.floor(c.col / g.f));
+  const ok = !!state && state.h.length === g.gw * g.gh;
+  const h = ok ? state!.h[gi] : 0, u = ok ? state!.u[gi] : 0, v = ok ? state!.v[gi] : 0, z = terrain[c.i];
   const lines = [`<b>${(c.col * dx).toFixed(0)} m, ${(c.row * dx * aspect).toFixed(0)} m</b>`, `ground ${z.toFixed(2)} m`];
   if (h > 0.001) lines.push(`depth <b>${h.toFixed(2)} m</b>, level ${(z + h).toFixed(2)} m`, `speed ${Math.hypot(u, v).toFixed(2)} m/s`);
   else lines.push('dry');
-  if (maxDepth && maxDepth[c.i] > 0.001) lines.push(`max depth ${maxDepth[c.i].toFixed(2)} m`);
+  if (maxDepth && maxDepth.length === g.gw * g.gh && maxDepth[gi] > 0.001) lines.push(`max depth ${maxDepth[gi].toFixed(2)} m`);
   ui.tip.innerHTML = lines.join('<br>');
   const wr = ui.wrap.getBoundingClientRect();
   let x = ev.clientX - wr.left + 14, y = ev.clientY - wr.top + 14;
@@ -421,47 +544,48 @@ ui.colour.addEventListener('click', ev => {
 const GAUGE_COLORS = ['#e8590c', '#0ca678', '#7048e8', '#d6336c', '#1098ad', '#f59f00'];
 const gridCanvas = document.createElement('canvas');
 
-/** Paints the water layer over a terrain image (depth and value interpolated to its pixels); returns the layer's range. */
-function paintWater(b: Base, gw: number, gh: number, h: Float32Array | null, mx: Float32Array | null,
-                    vel: { u: Float32Array; v: Float32Array } | null, m: Mode, z: Float32Array) {
+/**
+ * Paints the water layer over a terrain image; returns the layer's range. The water lives on the model grid `g`
+ * (possibly coarser than the terrain): its surface is interpolated from the wet model cells and cut by the drawn
+ * terrain z (W x H), so shorelines follow the detailed ground, not the model cells.
+ */
+function paintWater(b: Base, g: Grid, h: Float32Array | null, mx: Float32Array | null,
+                    vel: { u: Float32Array; v: Float32Array } | null, m: Mode, z: Float32Array, zw: number, zh: number) {
   const field = m === 'max' ? mx : h;
-  if (!field || (m === 'speed' && !vel)) return { lo: 0, hi: 1 };
+  const { gw, gh, zc } = g;
+  if (!field || field.length !== gw * gh || (m === 'speed' && !vel)) return { lo: 0, hi: 1 };
   const N = field.length, wetTol = 0.01, val = new Float32Array(N);
   let lo = Infinity, hi = -Infinity;
   for (let i = 0; i < N; i++) {
     if (!(field[i] > wetTol)) continue;
-    const v = m === 'speed' ? Math.hypot(vel!.u[i], vel!.v[i]) : m === 'wse' ? z[i] + field[i] : field[i];
+    const v = m === 'speed' ? Math.hypot(vel!.u[i], vel!.v[i]) : m === 'wse' ? zc[i] + field[i] : field[i];
     val[i] = v; if (v < lo) lo = v; if (v > hi) hi = v;
   }
   if (!(hi > lo)) { lo = m === 'wse' ? lo - 1 : 0; hi = m === 'wse' ? lo + 2 : Math.max(0.1, hi); }
   if (m !== 'wse') lo = 0;
   if (m === 'depth' || m === 'max') hi = Math.max(hi, 2);            // shallow water stays light
   const stops = LAYER[m].stops, { rgb, shade, up, w, h: ph } = b, sqrtScale = m === 'depth' || m === 'max';
+  const k = up * g.f, cx = Math.max(0, gw - 2), cy = Math.max(0, gh - 2), sx = gw > 1 ? 1 : 0, sy = gh > 1 ? gw : 0;
   for (let py = 0; py < ph; py++) {
-    const fy = Math.min(gh - 1, Math.max(0, (py + 0.5) / up - 0.5)), r0 = Math.min(gh - 2, Math.floor(fy)), ty = fy - r0;
+    const fy = Math.min(gh - 1, Math.max(0, (py + 0.5) / k - 0.5)), r0 = Math.min(cy, Math.floor(fy)), ty = fy - r0;
+    const zr = Math.min(zh - 1, Math.floor(py / up));
     for (let px = 0; px < w; px++) {
-      let d: number, v: number;
-      if (up === 1) {
-        const j = py * gw + px; d = field[j]; if (!(d > wetTol)) continue; v = val[j];
-      } else {
-        const fx = Math.min(gw - 1, Math.max(0, (px + 0.5) / up - 0.5)), c0 = Math.min(gw - 2, Math.floor(fx)), tx = fx - c0;
-        const i = r0 * gw + c0, w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
-        // water surface from the wet corners, cut by the terrain: shorelines follow the ground, not the cell edges
-        let s = 0, sv = 0, ws = 0;
-        if (field[i] > wetTol) { s += (z[i] + field[i]) * w00; sv += val[i] * w00; ws += w00; }
-        if (field[i + 1] > wetTol) { s += (z[i + 1] + field[i + 1]) * w10; sv += val[i + 1] * w10; ws += w10; }
-        if (field[i + gw] > wetTol) { s += (z[i + gw] + field[i + gw]) * w01; sv += val[i + gw] * w01; ws += w01; }
-        if (field[i + gw + 1] > wetTol) { s += (z[i + gw + 1] + field[i + gw + 1]) * w11; sv += val[i + gw + 1] * w11; ws += w11; }
-        if (ws < 0.2) continue;
-        const zi = b.exact ? z[Math.min(gh - 1, Math.floor(py / up)) * gw + Math.min(gw - 1, Math.floor(px / up))]
-                           : z[i] * w00 + z[i + 1] * w10 + z[i + gw] * w01 + z[i + gw + 1] * w11;
-        d = s / ws - zi;
-        if (!(d > wetTol)) continue;
-        v = sv / ws;
-      }
+      const fx = Math.min(gw - 1, Math.max(0, (px + 0.5) / k - 0.5)), c0 = Math.min(cx, Math.floor(fx)), tx = fx - c0;
+      const i = r0 * gw + c0, w00 = (1 - tx) * (1 - ty), w10 = tx * (1 - ty), w01 = (1 - tx) * ty, w11 = tx * ty;
+      // water surface from the wet corners only
+      let s = 0, sv = 0, ws = 0;
+      if (field[i] > wetTol) { s += (zc[i] + field[i]) * w00; sv += val[i] * w00; ws += w00; }
+      if (field[i + sx] > wetTol) { s += (zc[i + sx] + field[i + sx]) * w10; sv += val[i + sx] * w10; ws += w10; }
+      if (field[i + sy] > wetTol) { s += (zc[i + sy] + field[i + sy]) * w01; sv += val[i + sy] * w01; ws += w01; }
+      if (field[i + sy + sx] > wetTol) { s += (zc[i + sy + sx] + field[i + sy + sx]) * w11; sv += val[i + sy + sx] * w11; ws += w11; }
+      if (ws < 0.2) continue;
+      const ground = b.exact || up === 1 ? z[zr * zw + Math.min(zw - 1, Math.floor(px / up))] : bilinear(z, zw, zh, up, px, py);
+      const d = s / ws - ground;
+      if (!(d > wetTol)) continue;
+      const v = sv / ws;
       const tt = (v - lo) / (hi - lo), [R, G, B] = ramp(stops, sqrtScale ? Math.sqrt(Math.max(0, tt)) : tt);
-      const o = py * w + px, a = Math.min(0.92, 0.55 + 0.37 * Math.sqrt(Math.min(1, d / 0.4))), k = 0.9 + 0.12 * Math.min(1, shade[o]);
-      rgb[4 * o] = rgb[4 * o] * (1 - a) + a * R * k; rgb[4 * o + 1] = rgb[4 * o + 1] * (1 - a) + a * G * k; rgb[4 * o + 2] = rgb[4 * o + 2] * (1 - a) + a * B * k;
+      const o = py * w + px, a = Math.min(0.92, 0.55 + 0.37 * Math.sqrt(Math.min(1, d / 0.4))), kk = 0.9 + 0.12 * Math.min(1, shade[o]);
+      rgb[4 * o] = rgb[4 * o] * (1 - a) + a * R * kk; rgb[4 * o + 1] = rgb[4 * o + 1] * (1 - a) + a * G * kk; rgb[4 * o + 2] = rgb[4 * o + 2] * (1 - a) + a * B * kk;
     }
   }
   return { lo, hi };
@@ -470,7 +594,7 @@ function paintWater(b: Base, gw: number, gh: number, h: Float32Array | null, mx:
 function drawMap() {
   if (!base || !terrain) return;
   const img: Base = { ...base, rgb: new Uint8ClampedArray(base.rgb) };
-  const range = paintWater(img, W, H, state?.h ?? null, maxDepth, state, mode, terrain);
+  const range = paintWater(img, grid ?? identity(), state?.h ?? null, maxDepth, state, mode, terrain, W, H);
   gridCanvas.width = img.w; gridCanvas.height = img.h;
   gridCanvas.getContext('2d')!.putImageData(new ImageData(img.rgb, img.w, img.h), 0, 0);
 
@@ -680,4 +804,4 @@ log('Pick a scenario on the left, or drop a GeoTIFF terrain.');
 redraw();
 
 // For the browser console: playground.sim is the Simulation of the last run.
-(window as any).playground = { get sim() { return sim; }, get maxDepth() { return maxDepth; }, get flow() { return flow; } };
+(window as any).playground = { get sim() { return sim; }, get maxDepth() { return maxDepth; }, get flow() { return flow; }, timing };
