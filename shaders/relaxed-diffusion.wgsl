@@ -1,143 +1,124 @@
-// relaxed-diffusion.wgsl: gravity relaxation of the water surface. Each cell passes water to lower neighbours in
-// proportion to g dt / dx times the surface difference (stable for g dt / dx <= 0.25), limited to half the surface
-// difference and a quarter of the depth. velX/velY hold the net depth flux.
+// relaxed-diffusion.wgsl: frictionless relaxation of the water surface, a fast screening scheme: water crosses each
+// face at the free-fall speed of its head difference, q = h_f sqrt(2 g dEta) (no friction, no inertia).
 //
-// Bindings (shared layout): 0 params (dt, dx, width, height, gravity, diffusion, minHeight, -, -, uniform rain
-// [m/s], ping-pong index, max wave speed), 1 terrain [m], 2 depth in, 3 depth out [m], 4/5 velX/velY, 6 Manning n,
-// 7 cell mask (0 active; 2 excluded: treated as an open boundary and kept dry).
+// Shared by the surface-routing schemes (diffusive-wave, kinematic-wave-upwind, relaxed-diffusion,
+// fast-gravity-driven): each face discharge q [m2/s] is computed by both cells it separates, from the same inputs, so
+// what one cell loses its neighbour gains (mass is conserved to rounding). Two limits per face and substep:
+//   - no overshoot: water driven by the surface difference moves at most a fifth of that difference (no see-saw);
+//   - positivity: at most a quarter of the giving cell's water (four faces cannot drain it below zero).
+// Time step (adaptive, after Hunter et al. 2005): each cell reports the step at which its faces would reach the
+// no-overshoot limit, as a wave speed 0.45 dx / dt in velX's second slot, at most BOOST x its own |u| + sqrt(g h);
+// the engine's GPU reduction takes the largest over the domain, so the step shrinks where the flux needs it instead of
+// the limit throttling the flow (on flat water, where the needed step goes to zero, the limit takes over below
+// 1 / BOOST of the wave step). There is no division by depth or slope. velX/velY (first slot): cell velocity [m/s].
+//
+// Bindings (shared layout): 0 params (dt, dx, width, height, gravity, -, minHeight, -, -, uniform rain [m/s], -,
+// max wave speed), 1 terrain [m], 2 depth in, 3 depth out [m], 4/5 velX/velY, 6 Manning n, 7 cell mask (0 active;
+// 2 excluded: open boundary, kept dry).
 
 struct Params {
-    dt: f32,
-    dx: f32,
-    width: f32,
-    height: f32,
-    gravity: f32,
-    diffusion: f32,
-    minHeight: f32,
-    source_x: f32,
-    source_y: f32,
-    source_rate: f32
+    dt:          f32,
+    dx:          f32,
+    width:       f32,
+    height:      f32,
+    gravity:     f32,
+    diffusion:   f32,
+    minHeight:   f32,
+    source_x:    f32,
+    source_y:    f32,
+    source_rate: f32,
+    pad0:        f32,
+    alphaMax:    f32,
 }
 
-@group(0) @binding(0) var<uniform> params : Params;
-@group(0) @binding(1) var<storage, read> terrain : array<f32>;
-@group(0) @binding(2) var<storage, read> water_in : array<f32>;
+@group(0) @binding(0) var<uniform>             params    : Params;
+@group(0) @binding(1) var<storage, read>       terrain   : array<f32>;
+@group(0) @binding(2) var<storage, read>       water_in  : array<f32>;
 @group(0) @binding(3) var<storage, read_write> water_out : array<f32>;
-@group(0) @binding(4) var<storage, read_write> velX : array<f32>;
-@group(0) @binding(5) var<storage, read_write> velY : array<f32>;
-@group(0) @binding(7) var<storage, read> cellMask : array<u32>;
+@group(0) @binding(4) var<storage, read_write> velX      : array<f32>;
+@group(0) @binding(5) var<storage, read_write> velY      : array<f32>;
+@group(0) @binding(6) var<storage, read>       manningMap: array<f32>;
+@group(0) @binding(7) var<storage, read>       cellMask  : array<u32>;
 
+const MAX_DEPTH : f32 = 500.0;
+const MAX_VEL   : f32 = 30.0;
+const NO_OVERSHOOT : f32 = 0.2;   // of the surface difference, per face and substep
+const POSITIVITY   : f32 = 0.25;  // of the giving cell's water, per face and substep
+const BOOST        : f32 = 30.0;  // the adaptive step goes down to 1 / BOOST of the wave step
 
-fn getIdx(x: u32, y: u32) -> u32 {
-    return y * u32(params.width) + x;
+fn stepDt() -> f32 {
+    let a = params.alphaMax;
+    return select(params.dt, min(params.dt, 0.45 * params.dx / (a + 1e-8)), a > 1e-8);
+}
+fn nOf(i: u32) -> f32 { let n = manningMap[i]; return select(0.035, n, n > 0.001); }
+fn pow53(h: f32) -> f32 { return select(0.0, exp2((5.0 / 3.0) * log2(max(h, 1e-6))), h > 0.0); }
+
+// The scheme's discharge magnitude [m2/s] through a face, from L to R when the surface falls that way (x), and 1 when
+// it is driven by the surface difference (y; then the no-overshoot limit applies).
+// hf: flow depth at the face (max surface - max bed), hd: depth of the giving (higher-surface) cell, S: |surface slope|,
+// dEta: |surface difference| [m], dz: bed drop toward the receiving cell [m] (negative: uphill), n: Manning n.
+fn rate(hf: f32, hd: f32, S: f32, dEta: f32, dz: f32, n: f32) -> vec2<f32> {
+    return vec2<f32>(hf * sqrt(2.0 * params.gravity * dEta), 1.0);
 }
 
-const MAX_DEPTH_RD : f32 = 500.0;
-const MAX_VEL_RD   : f32 = 50.0;
+// Discharge [m2/s] through the face between L and R, positive from L to R, and the step [s] at which it would reach
+// the no-overshoot limit. An excluded cell on one side takes the other side's bed and no water (open boundary).
+fn face(iL: u32, iR: u32, dt: f32) -> vec2<f32> {
+    let offL = cellMask[iL] == 2u;
+    let offR = cellMask[iR] == 2u;
+    if offL && offR { return vec2<f32>(0.0, 1e9); }
+    var zL = terrain[iL]; var zR = terrain[iR];
+    var hL = max(water_in[iL], 0.0); var hR = max(water_in[iR], 0.0);
+    if offL { zL = zR; hL = 0.0; }
+    if offR { zR = zL; hR = 0.0; }
+    let eL = zL + hL;
+    let eR = zR + hR;
+    let dEta = abs(eL - eR);
+    let fromL = eL > eR;
+    let hd = select(hR, hL, fromL);
+    let hf = max(eL, eR) - max(zL, zR);
+    if hd <= params.minHeight || hf <= params.minHeight || dEta <= 0.0 { return vec2<f32>(0.0, 1e9); }
+    let nf = 0.5 * (select(nOf(iL), nOf(iR), offL) + select(nOf(iR), nOf(iL), offR));
+    let dz = select(zR - zL, zL - zR, fromL);
+    let r = rate(hf, hd, dEta / params.dx, dEta, dz, nf);
+    let q0 = max(r.x, 0.0);
+    var cap = POSITIVITY * hd * params.dx / dt;
+    var need = 1e9;
+    if r.y > 0.5 {
+        cap = min(cap, NO_OVERSHOOT * dEta * params.dx / dt);
+        need = select(1e9, NO_OVERSHOOT * dEta * params.dx / q0, q0 > 0.0);
+    }
+    let q = min(q0, cap);
+    return vec2<f32>(select(-q, q, fromL), need);
+}
 
-@compute @workgroup_size(16,16)
+@compute @workgroup_size(16, 16)
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let x = id.x;
     let y = id.y;
     let w = u32(params.width);
-    let h = u32(params.height);
-    if x >= w || y >= h { return; }
-
-    let idx = getIdx(x, y);
-
-    if cellMask[idx] == 2u {
-        water_out[idx] = 0.0;
-        velX[idx] = 0.0;
-        velY[idx] = 0.0;
+    let hgt = u32(params.height);
+    if x >= w || y >= hgt { return; }
+    let i = y * w + x;
+    let edge = x == 0u || x == w - 1u || y == 0u || y == hgt - 1u || cellMask[i] == 2u;
+    if edge {
+        water_out[i] = 0.0; velX[i] = 0.0; velY[i] = 0.0; velX[w * hgt + i] = 0.0;
         return;
     }
-
-    let B = terrain[idx];
-    let H = max(water_in[idx], 0.0);
-    let surface = B + H;
-
-    let K = min(params.gravity * params.dt / params.dx, 0.25) * params.diffusion;
-
-    let neighbors = array<vec2<i32>,4>(
-        vec2<i32>( 1,  0),
-        vec2<i32>(-1,  0),
-        vec2<i32>( 0,  1),
-        vec2<i32>( 0, -1)
-    );
-
-    var amounts = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
-    var total_inflow = 0.0;
-
-    for (var n = 0u; n < 4u; n++) {
-        let nx = i32(x) + neighbors[n].x;
-        let ny = i32(y) + neighbors[n].y;
-
-        var Hn = 0.0;
-        var Bn = B - 1.0;
-        if nx >= 0 && ny >= 0 && nx < i32(w) && ny < i32(h) {
-            let nidx = getIdx(u32(nx), u32(ny));
-            if cellMask[nidx] != 2u {
-                Hn = max(water_in[nidx], 0.0);
-                Bn = terrain[nidx];
-            }
-        }
-        let surfaceN = Bn + Hn;
-
-        let diff = surface - surfaceN;
-
-        let wave_speed = sqrt(2.0 * params.gravity * max(abs(diff), 0.001));
-        let K_slope = clamp(wave_speed * params.dt / params.dx, 0.0, 0.45) * params.diffusion;
-
-        var amount = diff * K_slope;
-
-        if amount > 0.0 {
-            let equalize_cap = diff * 0.5;
-            let mass_cap     = H * 0.25;
-            amount = min(amount, min(equalize_cap, mass_cap));
-        } else {
-            let equalize_cap = diff * 0.5;
-            let mass_cap     = -Hn * 0.25;
-            amount = max(amount, max(equalize_cap, mass_cap));
-        }
-
-        amounts[n] = amount;
-        if amount < 0.0 {
-            total_inflow += -amount;
-        }
-    }
-
-    let max_total_inflow = max(H * 0.5, 0.1);
-    var inflow_scale = 1.0;
-    if total_inflow > max_total_inflow {
-        inflow_scale = max_total_inflow / total_inflow;
-    }
-
-    var net_change = 0.0;
-    var vel = vec2<f32>(0.0, 0.0);
-    for (var n = 0u; n < 4u; n++) {
-        var amount = amounts[n];
-        if amount < 0.0 {
-            amount *= inflow_scale;
-        }
-        net_change -= amount;
-
-        vel += vec2<f32>(f32(neighbors[n].x), f32(neighbors[n].y)) * amount;
-    }
-
-    var newH = max(H + net_change, 0.0);
-
-    newH += params.source_rate * params.dt;
-
-    newH = clamp(newH, 0.0, MAX_DEPTH_RD);
-
-    var velOut = vec2<f32>(clamp(vel.x, -MAX_VEL_RD, MAX_VEL_RD), clamp(vel.y, -MAX_VEL_RD, MAX_VEL_RD));
-
-    if x == 0u || x == w - 1u || y == 0u || y == h - 1u || cellMask[idx] == 2u {
-        newH = 0.0;
-        velOut = vec2<f32>(0.0, 0.0);
-    }
-
-    water_out[idx] = newH;
-    velX[idx] = velOut.x;
-    velY[idx] = velOut.y;
+    let dt = stepDt();
+    let fE = face(i, i + 1u, dt);
+    let fW = face(i - 1u, i, dt);
+    let fS = face(i, i + w, dt);
+    let fN = face(i - w, i, dt);
+    let qE = fE.x; let qW = fW.x; let qS = fS.x; let qN = fN.x;
+    let H = max(water_in[i], 0.0);
+    let newH = min(max(H + dt / params.dx * (qW - qE + qN - qS), 0.0) + params.source_rate * dt, MAX_DEPTH);
+    water_out[i] = newH;
+    let hv = max(newH, 0.05);
+    velX[i] = select(0.0, clamp(0.5 * (qW + qE) / hv, -MAX_VEL, MAX_VEL), newH > params.minHeight);
+    velY[i] = select(0.0, clamp(0.5 * (qN + qS) / hv, -MAX_VEL, MAX_VEL), newH > params.minHeight);
+    // the step these faces need, as a wave speed for the engine's reduction (second slot of velX)
+    let need = min(min(fE.y, fW.y), min(fS.y, fN.y));
+    let wave = abs(velX[i]) + abs(velY[i]) + sqrt(params.gravity * newH) + 0.5;
+    velX[w * hgt + i] = select(0.0, min(0.45 * params.dx / need, BOOST * wave), need < 1e8);
 }

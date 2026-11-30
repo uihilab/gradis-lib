@@ -804,4 +804,4 @@ log('Pick a scenario on the left, or drop a GeoTIFF terrain.');
 redraw();
 
 // For the browser console: playground.sim is the Simulation of the last run.
-(window as any).playground = { get sim() { return sim; }, get maxDepth() { return maxDepth; }, get flow() { return flow; }, timing };
+(window as any).playground = { get sim() { return sim; }, get maxDepth() { return maxDepth; }, get flow() { return flow; }, get state() { return state; }, get gauges() { return gauges; }, timing };

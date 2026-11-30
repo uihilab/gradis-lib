@@ -36,7 +36,8 @@ fn main(
         let u = velX[idx];
         let v = velY[idx];
         let speed = sqrt(u * u + v * v);
-        alpha = max(speed + sqrt(params.gravity * depth), ALPHA_FLOOR);
+        // the surface-routing schemes ask for a shorter step through velX's second slot (0 for the others)
+        alpha = max(max(speed + sqrt(params.gravity * depth), ALPHA_FLOOR), velX[w * h + idx]);
     }
     wgMax[lidx] = alpha;
     workgroupBarrier();

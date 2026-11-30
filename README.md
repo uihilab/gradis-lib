@@ -32,7 +32,7 @@ GPU (WebGPU) 2D flood simulation as a library. It covers the solvers, the water 
 ## Installation
 
 ```bash
-git clone https://github.com/uihilab/gradis-lib-private.git
+git clone https://github.com/uihilab/gradis-lib.git
 cd gradis-lib
 npm install
 npm run build        # shaders inlined into src/engine/shaders.ts, bundle to dist/ (ESM + CJS + .d.ts)
@@ -86,11 +86,15 @@ const dem = prepareDEM({ data, width, height }, { dx: 2, fill: 'full' });
 |---|---|---|
 | `fluxcell` | FluxCell: 2nd-order MUSCL-Hancock, HLLC, hydrostatic reconstruction, fused kernel, GPU timestep with rollback | m/s |
 | `lax-friedrichs` | Local Lax-Friedrichs (Rusanov), full shallow-water equations, well balanced, wetting and drying, CFL step from a GPU reduction | m/s |
-| `diffusive-wave-manning` | Diffusive wave with Manning friction in the local inertial form (Bates et al. 2010; semi-implicit friction, de Almeida et al. 2012): face discharges carried between steps, conservative, CFL step from a GPU reduction | m/s |
-| `diffusive-wave` | Diffusive wave | depth flux per substep |
-| `kinematic-wave` | Kinematic wave, upwind on the bed slope, Manning discharge, for steep terrain (water in hollows stays put); conservative, CFL step from a GPU reduction | m/s |
-| `relaxed-diffusion` | Gravity relaxation of the water surface (fast screening) | depth flux per substep |
-| `slope-proportional` | Slope-proportional transfer (fast filling and spilling) | depth flux per substep |
+| `diffusive-wave-manning` | Diffusive wave with Manning friction in the local inertial form (Bates et al. 2010; semi-implicit friction and theta = 0.7 face averaging, de Almeida et al. 2012): face discharges carried between steps | m/s |
+| `diffusive-wave` | Diffusive (zero-inertia) wave: Manning discharge from the face flow depth and the water-surface slope | m/s |
+| `kinematic-wave` | Kinematic wave, upwind: Manning discharge from the giving cell's depth along the water-surface slope (fills and spills hollows) | m/s |
+| `relaxed-diffusion` | Gravity relaxation of the water surface at the shallow-water wave speed, no friction (fast screening) | m/s |
+| `slope-proportional` | Velocity proportional to the water-surface slope (1 m/s at 1 %, at most 5 m/s): fast filling and spilling | m/s |
+
+The explicit schemes compute each face discharge once for both cells it separates (mass is conserved to rounding),
+never move more than a fifth of the surface difference or a quarter of a cell's water through a face per substep, and
+take the CFL step of the GPU-reduced wave speed.
 
 `advance(seconds)` always ends exactly on the requested time:
 - **FluxCell** stops on the target time.

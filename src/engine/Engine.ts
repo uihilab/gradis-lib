@@ -12,7 +12,7 @@
  */
 import { SHADERS } from './shaders.js';
 import { FluxCell } from './FluxCell.js';
-import { SOLVERS, CFL_SOLVERS, maxSubstep, isSolverName, type SolverName } from './solvers.js';
+import { SOLVERS, CFL_SOLVERS, isSolverName, type SolverName } from './solvers.js';
 
 declare const GPUBufferUsage: Record<'STORAGE' | 'COPY_SRC' | 'COPY_DST' | 'UNIFORM' | 'MAP_READ', number>;
 declare const GPUShaderStage: Record<'COMPUTE', number>;
@@ -318,6 +318,8 @@ export class Engine {
     this.solverName = name;
     // under FluxCell the explicit pipeline is kept built with lax-friedrichs (its velocities are m/s too)
     this.buildPhysics(SOLVERS[name].shader ?? 'lax-friedrichs.wgsl');
+    // velX's second slot carries the step the surface-routing schemes ask for: cleared for the new scheme
+    this.device.queue.writeBuffer(this.velX, 4 * this.width * this.height, new Float32Array(this.width * this.height));
     if (this.fluxcell && name !== 'fluxcell') { this.fluxcell.destroy(); this.fluxcell = null; }
     if (name === 'fluxcell') {
       this.fluxcell?.destroy();
@@ -448,10 +450,8 @@ export class Engine {
       this.fluxcell.setRain(this.rainUniform, this.hasRainGrid ? this.rainGrid : null);
       this.fluxcell.setContributions(this.contributions(tMid));
       result = await this.fluxcell.advance(seconds);
-    } else if (CFL_SOLVERS.has(this.solverName)) {
-      result = await this.advanceLogged(seconds, tMid);
     } else {
-      result = await this.advanceFixed(seconds, tMid);
+      result = await this.advanceLogged(seconds, tMid);   // every explicit scheme takes the CFL step
     }
     if (this.maximaPass) this.updateMaxima();
     this.time += seconds;
@@ -488,21 +488,6 @@ export class Engine {
       guess = limited ? sum / K : 2 * dt;
     }
     this.dtGuess = guess;
-    return { steps, advanced: seconds - remaining };
-  }
-
-  // Fixed-step schemes: every substep takes exactly its dt, at most the scheme's stability cap.
-  private async advanceFixed(seconds: number, tMid: number) {
-    const cap = maxSubstep(this.solverName, this.dx, this.gravity);
-    let remaining = seconds, steps = 0;
-    while (remaining > 1e-9 * Math.max(1, seconds)) {
-      const K = Math.min(this.batchCap, Math.max(1, Math.ceil(remaining / cap)));
-      const dt = Math.fround(Math.min(cap, remaining / K));
-      if (!(dt > 0)) break;
-      this.encodeBatch(dt, K, tMid, false);
-      remaining -= dt * K; steps += K;
-    }
-    await this.device.queue.onSubmittedWorkDone();
     return { steps, advanced: seconds - remaining };
   }
 
@@ -592,7 +577,7 @@ export class Engine {
   get depthBuffer(): GPUBuffer { return this.pingPong === 1 ? this.waterB : this.waterA; }
   // schemes that ping-pong their fluxes keep the current ones in the second slot after an odd substep
   private get velOffset(): number {
-    return this.solverName === 'slope-proportional' ? this.pingPong * 4 * this.width * this.height : 0;
+    return 0;
   }
 
   private ensureStaging() {
