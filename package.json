@@ -1,6 +1,6 @@
 {
   "name": "gradis-lib",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "GPU (WebGPU) 2D flood simulation: shallow-water and diffusive-wave solvers, water inputs and terrain preparation, for grids of tens of millions of cells.",
   "main": "./dist/index.cjs",
@@ -48,5 +48,5 @@
     "shallow-water-equations",
     "geospatial"
   ],
-  "license": "MIT"
+  "license": "PolyForm-Noncommercial-1.0.0"
 }

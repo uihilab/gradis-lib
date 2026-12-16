@@ -179,4 +179,13 @@ gradis-lib is developed at the Hydroinformatics Lab at Tulane University.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+gradis-lib is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE): research,
+teaching, personal study and other noncommercial use is free, and commercial use requires a
+separate commercial license (contact <COMMERCIAL LICENSING CONTACT>). The FluxCell
+solver ([`fluxcell-gpu`](https://github.com/uihilab/fluxcell)) is licensed separately; see its
+LICENSE.
+
+## Contributing
+
+Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). Pull requests are accepted
+after the contributor signs the [Contributor License Agreement](CLA.md).
